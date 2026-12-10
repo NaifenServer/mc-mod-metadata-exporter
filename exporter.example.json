@@ -1,0 +1,15 @@
+{
+  "endpoint": "https://mods.example.com/api/sync",
+  "tokenEnv": "MC_MOD_METADATA_EXPORTER_TOKEN",
+  "cachePath": "C:\\mc-mod-metadata-exporter\\exporter-cache.json",
+  "servers": [
+    {
+      "serverId": "survival-neoforge-1211",
+      "modsDir": "D:\\mc-servers\\neoforge-1.21.1\\mods"
+    },
+    {
+      "serverId": "tech-fabric-1214",
+      "modsDir": "D:\\mc-servers\\fabric-1.21.4\\mods"
+    }
+  ]
+}

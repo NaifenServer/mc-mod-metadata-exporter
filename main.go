@@ -13,6 +13,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strings"
 	"time"
@@ -26,11 +27,13 @@ type ServerTarget struct {
 }
 
 type Config struct {
-	Endpoint  string         `json:"endpoint"`
-	TokenEnv  string         `json:"tokenEnv"`
-	Token     string         `json:"token,omitempty"`
-	CachePath string         `json:"cachePath"`
-	Servers   []ServerTarget `json:"servers"`
+	Endpoint          string         `json:"endpoint"`
+	TokenEnv          string         `json:"tokenEnv"`
+	Token             string         `json:"token,omitempty"`
+	CachePath         string         `json:"cachePath"`
+	ScanDirs          []string       `json:"scanDirs,omitempty"`
+	Servers           []ServerTarget `json:"servers,omitempty"`
+	MaxPartialBatches int            `json:"maxPartialBatches,omitempty"`
 }
 
 type RawJarMeta struct {
@@ -358,13 +361,138 @@ func scanServer(target ServerTarget, cache map[string]LocalCacheEntry) (RawInven
 	}, nil
 }
 
-func postWithChunkLoop(client *http.Client, endpoint, token string, reqBody RawInventoryRequest) error {
+func canonicalPathKey(p string) string {
+	abs, err := filepath.Abs(p)
+	if err != nil {
+		abs = filepath.Clean(p)
+	}
+	if runtime.GOOS == "windows" {
+		return strings.ToLower(abs)
+	}
+	return abs
+}
+
+func isExistingDir(path string) bool {
+	info, err := os.Stat(path)
+	return err == nil && info.IsDir()
+}
+
+func discoverDirTargets(serverName, serverDir string) []ServerTarget {
+	modsPath := filepath.Join(serverDir, "mods")
+	pluginsPath := filepath.Join(serverDir, "plugins")
+	hasMods := isExistingDir(modsPath)
+	hasPlugins := isExistingDir(pluginsPath)
+
+	switch {
+	case hasMods && hasPlugins:
+		return []ServerTarget{
+			{ServerID: serverName + "-mods", ModsDir: modsPath},
+			{ServerID: serverName + "-plugins", ModsDir: pluginsPath},
+		}
+	case hasMods:
+		return []ServerTarget{{ServerID: serverName, ModsDir: modsPath}}
+	case hasPlugins:
+		return []ServerTarget{{ServerID: serverName, ModsDir: pluginsPath}}
+	default:
+		return nil
+	}
+}
+
+func resolveTargets(cfg Config) ([]ServerTarget, []error) {
+	var targets []ServerTarget
+	var errs []error
+	seenDirs := make(map[string]bool)
+	seenIDs := make(map[string]string)
+
+	addCandidate := func(c ServerTarget) {
+		key := canonicalPathKey(c.ModsDir)
+		if seenDirs[key] {
+			return
+		}
+		if prev, dup := seenIDs[c.ServerID]; dup {
+			errs = append(errs, fmt.Errorf("duplicate serverId %q (%q and %q)", c.ServerID, prev, c.ModsDir))
+			return
+		}
+		seenDirs[key] = true
+		seenIDs[c.ServerID] = c.ModsDir
+		targets = append(targets, c)
+	}
+
+	for _, t := range cfg.Servers {
+		serverID := strings.TrimSpace(t.ServerID)
+		modsDir := strings.TrimSpace(t.ModsDir)
+		if serverID == "" || modsDir == "" {
+			errs = append(errs, fmt.Errorf("invalid server entry (serverId=%q, modsDir=%q)", t.ServerID, t.ModsDir))
+			continue
+		}
+		if prev, dup := seenIDs[serverID]; dup {
+			errs = append(errs, fmt.Errorf("duplicate serverId %q (%q and %q)", serverID, prev, modsDir))
+			continue
+		}
+		seenDirs[canonicalPathKey(modsDir)] = true
+		seenIDs[serverID] = modsDir
+		targets = append(targets, ServerTarget{ServerID: serverID, ModsDir: modsDir})
+	}
+
+	for _, rawRoot := range cfg.ScanDirs {
+		root := strings.TrimSpace(rawRoot)
+		if root == "" {
+			continue
+		}
+		info, err := os.Stat(root)
+		if err != nil {
+			errs = append(errs, fmt.Errorf("scan dir %q: %w", root, err))
+			continue
+		}
+		if !info.IsDir() {
+			errs = append(errs, fmt.Errorf("scan dir %q is not a directory", root))
+			continue
+		}
+
+		rootLabelPath := root
+		if abs, err := filepath.Abs(root); err == nil {
+			rootLabelPath = abs
+		}
+		if direct := discoverDirTargets(filepath.Base(filepath.Clean(rootLabelPath)), root); len(direct) > 0 {
+			for _, c := range direct {
+				addCandidate(c)
+			}
+			continue
+		}
+
+		entries, err := os.ReadDir(root)
+		if err != nil {
+			errs = append(errs, fmt.Errorf("read scan dir %q: %w", root, err))
+			continue
+		}
+		for _, entry := range entries {
+			childDir := filepath.Join(root, entry.Name())
+			isDir := entry.IsDir()
+			if !isDir && entry.Type()&os.ModeSymlink != 0 {
+				isDir = isExistingDir(childDir)
+			}
+			if !isDir {
+				continue
+			}
+			for _, c := range discoverDirTargets(entry.Name(), childDir) {
+				addCandidate(c)
+			}
+		}
+	}
+
+	return targets, errs
+}
+
+var partialRetryDelay = 500 * time.Millisecond
+
+func postWithChunkLoop(client *http.Client, endpoint, token string, reqBody RawInventoryRequest, maxBatches int) error {
 	payload, err := json.Marshal(reqBody)
 	if err != nil {
 		return err
 	}
 
-	for attempt := 1; attempt <= 10; attempt++ {
+	prevRemaining := -1
+	for attempt := 1; maxBatches <= 0 || attempt <= maxBatches; attempt++ {
 		req, err := http.NewRequest(http.MethodPost, endpoint, bytes.NewReader(payload))
 		if err != nil {
 			return err
@@ -393,10 +521,22 @@ func postWithChunkLoop(client *http.Client, endpoint, token string, reqBody RawI
 			fmt.Printf("[%s] status=%s mods=%d\n", reqBody.ServerID, out.Status, len(reqBody.Mods))
 			return nil
 		}
-		fmt.Printf("[%s] partial batch complete, remaining=%d\n", reqBody.ServerID, out.Remaining)
-		time.Sleep(500 * time.Millisecond)
+		if out.Remaining <= 0 {
+			return fmt.Errorf("[%s] partial sync returned non-positive remaining=%d", reqBody.ServerID, out.Remaining)
+		}
+		if prevRemaining >= 0 && out.Remaining >= prevRemaining {
+			return fmt.Errorf("[%s] partial sync stalled at remaining=%d (previous=%d)", reqBody.ServerID, out.Remaining, prevRemaining)
+		}
+		prevRemaining = out.Remaining
+		fmt.Printf("[%s] partial batch %d complete, remaining=%d\n", reqBody.ServerID, attempt, out.Remaining)
+		if maxBatches > 0 && attempt >= maxBatches {
+			break
+		}
+		if partialRetryDelay > 0 {
+			time.Sleep(partialRetryDelay)
+		}
 	}
-	return fmt.Errorf("[%s] exceeded max partial sync iterations", reqBody.ServerID)
+	return fmt.Errorf("[%s] exceeded max partial sync iterations (%d)", reqBody.ServerID, maxBatches)
 }
 
 func main() {
@@ -425,6 +565,13 @@ func main() {
 		os.Exit(1)
 	}
 
+	if len(cfg.ScanDirs) == 0 && len(cfg.Servers) == 0 {
+		fmt.Fprintln(os.Stderr, "no servers or scanDirs configured")
+		os.Exit(1)
+	}
+
+	targets, discoverErrs := resolveTargets(cfg)
+
 	cache := make(map[string]LocalCacheEntry)
 	if cfg.CachePath != "" {
 		if raw, err := os.ReadFile(cfg.CachePath); err == nil {
@@ -432,21 +579,38 @@ func main() {
 		}
 	}
 
+	failed := 0
+	for _, err := range discoverErrs {
+		fmt.Fprintf(os.Stderr, "discovery failed: %v\n", err)
+		failed++
+	}
+
 	client := &http.Client{Timeout: 30 * time.Second}
-	for _, target := range cfg.Servers {
+	for _, target := range targets {
 		inv, err := scanServer(target, cache)
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "[%s] scan failed: %v\n", target.ServerID, err)
+			failed++
 			continue
 		}
-		if err := postWithChunkLoop(client, cfg.Endpoint, token, inv); err != nil {
+		if err := postWithChunkLoop(client, cfg.Endpoint, token, inv, cfg.MaxPartialBatches); err != nil {
 			fmt.Fprintf(os.Stderr, "[%s] upload failed: %v\n", target.ServerID, err)
+			failed++
 		}
 	}
 
 	if cfg.CachePath != "" {
-		if out, err := json.MarshalIndent(cache, "", "  "); err == nil {
-			_ = os.WriteFile(cfg.CachePath, out, 0o600)
+		if err := os.MkdirAll(filepath.Dir(cfg.CachePath), 0o755); err != nil {
+			fmt.Fprintf(os.Stderr, "create cache dir: %v\n", err)
+		} else if out, err := json.MarshalIndent(cache, "", "  "); err != nil {
+			fmt.Fprintf(os.Stderr, "marshal cache: %v\n", err)
+		} else if err := os.WriteFile(cfg.CachePath, out, 0o600); err != nil {
+			fmt.Fprintf(os.Stderr, "write cache: %v\n", err)
 		}
+	}
+
+	if failed > 0 {
+		fmt.Fprintf(os.Stderr, "exporter finished with %d error(s)\n", failed)
+		os.Exit(1)
 	}
 }

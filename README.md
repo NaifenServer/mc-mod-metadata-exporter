@@ -2,11 +2,26 @@
 
 Lightweight single-file cross-loader Minecraft mod JAR metadata and hash exporter.
 
-Reads embedded JAR metadata across multiple server `mods/` directories (Fabric, NeoForge, Forge, Quilt, Bukkit/Paper) via the ZIP Central Directory (`MANIFEST.MF` fallback included), computes `SHA-512` and CurseForge normalized `Murmur2` hashes, skips non-`.jar` files silently, caches unchanged files locally by `(size, mtime)`, and exports inventories over HTTPS (`POST /api/sync` with Bearer token and chunked `partial` loop).
+Reads embedded JAR metadata across multiple server `mods/` and `plugins/` directories (Fabric, NeoForge, Forge, Quilt, Bukkit/Paper) via the ZIP Central Directory (`MANIFEST.MF` fallback included), computes `SHA-512` and CurseForge normalized `Murmur2` hashes, skips non-`.jar` files silently, caches unchanged files locally by `(size, mtime)`, and exports inventories over HTTPS (`POST /api/sync` with Bearer token and chunked `partial` loop).
+
+## Configuration
+
+- `scanDirs`: Parent directories (or individual server directories) to auto-discover at depth 1. Only checks `<server>/mods` and `<server>/plugins` without reading `world/`, `logs/`, or other directories.
+  - Only `mods/` exists -> `serverId` is `<folder>`.
+  - Only `plugins/` exists -> `serverId` is `<folder>`.
+  - Both `mods/` and `plugins/` exist -> exported separately as `<folder>-mods` and `<folder>-plugins`.
+- `servers`: Optional explicit `{ "serverId", "modsDir" }` entries. Explicit entries override auto-discovered directories pointing to the same path.
+- `maxPartialBatches`: Maximum `partial` retry batches per server (`0` by default = no fixed cap while `remaining` strictly decreases; aborts immediately if `remaining` stalls or is `<= 0`).
+- Exit status: Exits with code `1` if discovery, scanning, or upload fails for any server so Windows Task Scheduler detects failures.
 
 ## Build (Windows x64)
 
+GitHub Actions (`.github/workflows/build.yml`) builds `mc-mod-metadata-exporter.exe` on every push/PR/manual dispatch (uploaded as a workflow artifact) and attaches it to GitHub Releases on `v*` tags.
+
+To build locally:
+
 ```bash
+go mod tidy
 GOOS=windows GOARCH=amd64 CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o mc-mod-metadata-exporter.exe .
 ```
 

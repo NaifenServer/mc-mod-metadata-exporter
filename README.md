@@ -1,8 +1,8 @@
 # mc-mod-metadata-exporter
 
-Lightweight single-file cross-loader Minecraft mod JAR metadata and hash exporter.
+Lightweight single-binary Rust exporter for cross-loader Minecraft mod JAR metadata and hashes.
 
-Reads embedded JAR metadata across multiple server `mods/` and `plugins/` directories (Fabric, NeoForge, Forge, Quilt, Bukkit/Paper) via the ZIP Central Directory (`MANIFEST.MF` fallback included), computes `SHA-512` and CurseForge normalized `Murmur2` hashes, skips non-`.jar` files silently, caches unchanged files locally by `(size, mtime)`, and exports inventories over HTTPS (`POST /api/sync` with Bearer token and chunked `partial` loop).
+Reads embedded JAR metadata across multiple server `mods/` and `plugins/` directories (Fabric, NeoForge, Forge, Quilt, Bukkit/Paper) via the ZIP Central Directory (`MANIFEST.MF` fallback included), computes `SHA-512` and CurseForge normalized `Murmur2` hashes, skips non-`.jar` files silently, caches unchanged files locally by `(size, mtime)`, and exports inventories over HTTPS (`POST /api/sync` with Bearer token and chunked `partial` loop). HTTPS validates certificates against the OS trust store and honors standard proxy environment variables.
 
 ## Configuration
 
@@ -16,14 +16,16 @@ Reads embedded JAR metadata across multiple server `mods/` and `plugins/` direct
 
 ## Build (Windows x64)
 
-GitHub Actions (`.github/workflows/build.yml`) builds `mc-mod-metadata-exporter.exe` on every push/PR/manual dispatch (uploaded as a workflow artifact) and attaches it to GitHub Releases on `v*` tags.
+GitHub Actions (`.github/workflows/build.yml`) builds `mc-mod-metadata-exporter.exe` with Rust stable on `windows-latest` on every push/PR/manual dispatch, uploading `dist/mc-mod-metadata-exporter.exe` and `dist/checksums.txt` as the `mc-mod-metadata-exporter-windows-amd64` workflow artifact, then attaches both files to GitHub Releases on `v*` tags.
 
-To build locally:
+To build locally with Rust stable on Windows:
 
 ```bash
-go mod tidy
-GOOS=windows GOARCH=amd64 CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o mc-mod-metadata-exporter.exe .
+cargo test
+cargo build --release
 ```
+
+This produces `target/release/mc-mod-metadata-exporter.exe`.
 
 ## Task Scheduler Usage
 

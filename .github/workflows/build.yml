@@ -14,29 +14,32 @@ permissions:
 
 jobs:
   build:
-    runs-on: ubuntu-latest
+    runs-on: windows-latest
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
 
-      - name: Set up Go
-        uses: actions/setup-go@v7
+      - name: Set up Rust
+        uses: dtolnay/rust-toolchain@stable
         with:
-          go-version-file: go.mod
-          cache: false
+          components: clippy
 
-      - name: Tidy Go modules
-        run: go mod tidy
+      - name: Clippy
+        run: cargo clippy --all-targets --locked -- -D warnings
 
-      - name: Vet and test
-        run: |
-          go vet ./...
-          go test -v ./...
+      - name: Test
+        run: cargo test --locked --verbose
 
       - name: Build Windows amd64 binary
+        env:
+          RUSTFLAGS: -C target-feature=+crt-static
+        run: cargo build --release --locked
+
+      - name: Package artifacts
+        shell: bash
         run: |
           mkdir -p dist
-          GOOS=windows GOARCH=amd64 CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o dist/mc-mod-metadata-exporter.exe .
+          cp target/release/mc-mod-metadata-exporter.exe dist/
           (cd dist && sha256sum mc-mod-metadata-exporter.exe > checksums.txt)
 
       - name: Upload build artifacts

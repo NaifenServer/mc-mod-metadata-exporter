@@ -3,3 +3,4 @@ exporter-cache.json
 *.exe
 mc-mod-metadata-exporter
 .DS_Store
+/target/

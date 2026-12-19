@@ -112,9 +112,12 @@ func TestScanServer_HybridSingleInventory(t *testing.T) {
 	if inv.ServerID != "HybridServer" {
 		t.Fatalf("serverId = %q, want HybridServer", inv.ServerID)
 	}
-	wantMods := []struct{ kind, filename string }{
-		{"mod", "forge-mod.jar"},
-		{"plugin", "EssentialsX.jar"},
+	wantMods := []struct {
+		kind     ModKind
+		filename string
+	}{
+		{KindMod, "forge-mod.jar"},
+		{KindPlugin, "EssentialsX.jar"},
 	}
 	if len(inv.Mods) != len(wantMods) {
 		t.Fatalf("got %d mods (%+v), want %d", len(inv.Mods), inv.Mods, len(wantMods))
@@ -141,8 +144,148 @@ func TestScanServer_HybridSingleInventory(t *testing.T) {
 		t.Fatalf("cached inventoryHash = %q, want %q", cachedInv.InventoryHash, inv.InventoryHash)
 	}
 	if len(cachedInv.Mods) != len(wantMods) ||
-		cachedInv.Mods[0].Kind != "mod" || cachedInv.Mods[1].Kind != "plugin" {
+		cachedInv.Mods[0].Kind != KindMod || cachedInv.Mods[1].Kind != KindPlugin {
 		t.Fatalf("cached scan lost item kinds: %+v", cachedInv.Mods)
+	}
+}
+
+func TestResolveTargets_ExplicitMergesDiscoveredHybridDirs(t *testing.T) {
+	cases := []struct {
+		name     string
+		explicit func(modsDir, pluginsDir string) ServerTarget
+	}{
+		{
+			name: "explicit mods merges discovered plugins",
+			explicit: func(modsDir, pluginsDir string) ServerTarget {
+				return ServerTarget{ServerID: "Hybrid", ModsDir: modsDir}
+			},
+		},
+		{
+			name: "explicit plugins merges discovered mods",
+			explicit: func(modsDir, pluginsDir string) ServerTarget {
+				return ServerTarget{ServerID: "Hybrid", PluginsDir: pluginsDir}
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			root := t.TempDir()
+			hybrid := filepath.Join(root, "Hybrid")
+			modsDir := filepath.Join(hybrid, "mods")
+			pluginsDir := filepath.Join(hybrid, "plugins")
+			for _, d := range []string{modsDir, pluginsDir} {
+				if err := os.MkdirAll(d, 0o755); err != nil {
+					t.Fatalf("mkdir %s: %v", d, err)
+				}
+			}
+
+			targets, errs := resolveTargets(Config{
+				ScanDirs: []string{root},
+				Servers:  []ServerTarget{tc.explicit(modsDir, pluginsDir)},
+			})
+			if len(errs) != 0 {
+				t.Fatalf("unexpected errors: %v", errs)
+			}
+			if len(targets) != 1 {
+				t.Fatalf("got %d targets (%v), want 1", len(targets), targets)
+			}
+			got := targets[0]
+			if got.ServerID != "Hybrid" || got.ModsDir != modsDir || got.PluginsDir != pluginsDir {
+				t.Fatalf("target = %+v, want {ServerID:Hybrid ModsDir:%q PluginsDir:%q}", got, modsDir, pluginsDir)
+			}
+		})
+	}
+}
+
+func TestResolveTargets_ExplicitDifferentIDClaimsDiscoveredDir(t *testing.T) {
+	root := t.TempDir()
+	hybrid := filepath.Join(root, "Hybrid")
+	modsDir := filepath.Join(hybrid, "mods")
+	pluginsDir := filepath.Join(hybrid, "plugins")
+	for _, d := range []string{modsDir, pluginsDir} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatalf("mkdir %s: %v", d, err)
+		}
+	}
+
+	targets, errs := resolveTargets(Config{
+		ScanDirs: []string{root},
+		Servers:  []ServerTarget{{ServerID: "custom-hybrid", ModsDir: modsDir}},
+	})
+	if len(errs) != 0 {
+		t.Fatalf("unexpected errors: %v", errs)
+	}
+	if len(targets) != 2 {
+		t.Fatalf("got %d targets (%v), want 2", len(targets), targets)
+	}
+	got := make(map[string]ServerTarget, len(targets))
+	for _, target := range targets {
+		got[target.ServerID] = target
+	}
+	if target := got["custom-hybrid"]; target.ModsDir != modsDir || target.PluginsDir != "" {
+		t.Errorf("custom-hybrid = %+v, want ModsDir %q only", target, modsDir)
+	}
+	if target := got["Hybrid"]; target.ModsDir != "" || target.PluginsDir != pluginsDir {
+		t.Errorf("Hybrid = %+v, want PluginsDir %q only", target, pluginsDir)
+	}
+}
+
+func TestResolveTargets_ExplicitOccupiedSlotStillDuplicates(t *testing.T) {
+	root := t.TempDir()
+	hybrid := filepath.Join(root, "Hybrid")
+	modsDir := filepath.Join(hybrid, "mods")
+	pluginsDir := filepath.Join(hybrid, "plugins")
+	otherPlugins := filepath.Join(root, "other", "plugins")
+	for _, d := range []string{modsDir, pluginsDir} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatalf("mkdir %s: %v", d, err)
+		}
+	}
+
+	targets, errs := resolveTargets(Config{
+		ScanDirs: []string{root},
+		Servers: []ServerTarget{{
+			ServerID:   "Hybrid",
+			ModsDir:    modsDir,
+			PluginsDir: otherPlugins,
+		}},
+	})
+	if len(targets) != 1 || targets[0].ServerID != "Hybrid" {
+		t.Fatalf("unexpected targets: %v", targets)
+	}
+	if len(errs) != 1 {
+		t.Fatalf("got %d errors (%v), want 1", len(errs), errs)
+	}
+	if !strings.Contains(errs[0].Error(), "duplicate serverId") || !strings.Contains(errs[0].Error(), "Hybrid") {
+		t.Errorf("expected duplicate serverId error for Hybrid, got: %v", errs[0])
+	}
+}
+
+func TestResolveTargets_ExplicitDuplicateServerIDs(t *testing.T) {
+	tmp := t.TempDir()
+	modsDir := filepath.Join(tmp, "one", "mods")
+	pluginsDir := filepath.Join(tmp, "two", "plugins")
+	for _, d := range []string{modsDir, pluginsDir} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatalf("mkdir %s: %v", d, err)
+		}
+	}
+
+	targets, errs := resolveTargets(Config{
+		Servers: []ServerTarget{
+			{ServerID: "Dup", ModsDir: modsDir},
+			{ServerID: "Dup", PluginsDir: pluginsDir},
+		},
+	})
+	if len(targets) != 1 {
+		t.Fatalf("got %d targets (%v), want 1", len(targets), targets)
+	}
+	if len(errs) != 1 {
+		t.Fatalf("got %d errors (%v), want 1", len(errs), errs)
+	}
+	if !strings.Contains(errs[0].Error(), "duplicate serverId") || !strings.Contains(errs[0].Error(), "Dup") {
+		t.Errorf("expected duplicate serverId error for Dup, got: %v", errs[0])
 	}
 }
 

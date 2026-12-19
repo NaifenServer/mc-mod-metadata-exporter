@@ -9,8 +9,8 @@ Reads embedded JAR metadata across multiple server `mods/` and `plugins/` direct
 - `scanDirs`: Parent directories (or individual server directories) to auto-discover at depth 1. Only checks `<server>/mods` and `<server>/plugins` without reading `world/`, `logs/`, or other directories.
   - Only `mods/` exists -> `serverId` is `<folder>`; scanned JAR entries carry `"kind": "mod"`.
   - Only `plugins/` exists -> `serverId` is `<folder>`; scanned JAR entries carry `"kind": "plugin"`.
-  - Both `mods/` and `plugins/` exist -> one `RawInventoryRequest` with `serverId` `<folder>` containing entries from both directories, tagged internally with `"kind": "mod"` or `"kind": "plugin"`.
-- `servers`: Optional explicit `{ "serverId", "modsDir"?, "pluginsDir"? }` entries (at least one directory). Explicit entries override auto-discovered directories pointing to the same path.
+  - Both `mods/` and `plugins/` exist -> one `RawInventoryRequest` with `serverId` `<folder>` containing entries from both directories, serialized with `"kind": "mod"` or `"kind": "plugin"`.
+- `servers`: Optional explicit `{ "serverId", "modsDir"?, "pluginsDir"? }` entries (at least one directory). Explicit entries override auto-discovered directories pointing to the same path; when an explicit entry shares a `serverId` with a discovered hybrid folder, the folder's unclaimed directory is merged into the explicit entry, while conflicting extra directories still error as duplicate `serverId`.
 - `maxPartialBatches`: Maximum `partial` retry batches per server (`0` by default = no fixed cap while `remaining` strictly decreases; aborts immediately if `remaining` stalls or is `<= 0`).
 - Exit status: Exits with code `1` if discovery, scanning, or upload fails for any server so Windows Task Scheduler detects failures.
 

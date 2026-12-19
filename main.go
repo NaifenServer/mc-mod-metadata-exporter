@@ -22,8 +22,14 @@ import (
 )
 
 type ServerTarget struct {
-	ServerID string `json:"serverId"`
-	ModsDir  string `json:"modsDir"`
+	ServerID   string `json:"serverId"`
+	ModsDir    string `json:"modsDir,omitempty"`
+	PluginsDir string `json:"pluginsDir,omitempty"`
+}
+
+type scanDir struct {
+	path string
+	kind string
 }
 
 type Config struct {
@@ -46,6 +52,7 @@ type RawJarMeta struct {
 }
 
 type RawModFile struct {
+	Kind      string      `json:"kind"`
 	Filename  string      `json:"filename"`
 	SizeBytes int64       `json:"sizeBytes"`
 	SHA512    string      `json:"sha512"`
@@ -290,66 +297,83 @@ func extractJarMeta(path string) *RawJarMeta {
 }
 
 func scanServer(target ServerTarget, cache map[string]LocalCacheEntry) (RawInventoryRequest, error) {
-	entries, err := os.ReadDir(target.ModsDir)
-	if err != nil {
-		return RawInventoryRequest{}, err
+	dirs := make([]scanDir, 0, 2)
+	if target.ModsDir != "" {
+		dirs = append(dirs, scanDir{path: target.ModsDir, kind: "mod"})
+	}
+	if target.PluginsDir != "" {
+		dirs = append(dirs, scanDir{path: target.PluginsDir, kind: "plugin"})
+	}
+	if len(dirs) == 0 {
+		return RawInventoryRequest{}, fmt.Errorf("server %q has no mods or plugins directory", target.ServerID)
 	}
 
-	mods := make([]RawModFile, 0, len(entries))
-	for _, entry := range entries {
-		if entry.IsDir() || !strings.EqualFold(filepath.Ext(entry.Name()), ".jar") {
-			// Skip directories and non-.jar files (e.g. shaderpack .zip) silently.
-			continue
-		}
-		absPath := filepath.Join(target.ModsDir, entry.Name())
-		info, err := entry.Info()
+	mods := make([]RawModFile, 0)
+	for _, dir := range dirs {
+		entries, err := os.ReadDir(dir.path)
 		if err != nil {
 			return RawInventoryRequest{}, err
 		}
-		mtime := info.ModTime().UnixNano()
-		if cached, ok := cache[absPath]; ok && cached.SizeBytes == info.Size() && cached.MtimeUnix == mtime {
+		for _, entry := range entries {
+			if entry.IsDir() || !strings.EqualFold(filepath.Ext(entry.Name()), ".jar") {
+				// Skip directories and non-.jar files (e.g. shaderpack .zip) silently.
+				continue
+			}
+			absPath := filepath.Join(dir.path, entry.Name())
+			info, err := entry.Info()
+			if err != nil {
+				return RawInventoryRequest{}, err
+			}
+			mtime := info.ModTime().UnixNano()
+			if cached, ok := cache[absPath]; ok && cached.SizeBytes == info.Size() && cached.MtimeUnix == mtime {
+				mods = append(mods, RawModFile{
+					Kind:      dir.kind,
+					Filename:  entry.Name(),
+					SizeBytes: cached.SizeBytes,
+					SHA512:    cached.SHA512,
+					Murmur2:   cached.Murmur2,
+					JarMeta:   cached.JarMeta,
+				})
+				continue
+			}
+
+			data, err := os.ReadFile(absPath)
+			if err != nil {
+				return RawInventoryRequest{}, err
+			}
+			sum := sha512.Sum512(data)
+			shaHex := hex.EncodeToString(sum[:])
+			mm2 := murmur2CurseForge(data)
+			meta := extractJarMeta(absPath)
+
+			cache[absPath] = LocalCacheEntry{
+				SizeBytes: info.Size(),
+				MtimeUnix: mtime,
+				SHA512:    shaHex,
+				Murmur2:   mm2,
+				JarMeta:   meta,
+			}
 			mods = append(mods, RawModFile{
+				Kind:      dir.kind,
 				Filename:  entry.Name(),
-				SizeBytes: cached.SizeBytes,
-				SHA512:    cached.SHA512,
-				Murmur2:   cached.Murmur2,
-				JarMeta:   cached.JarMeta,
+				SizeBytes: info.Size(),
+				SHA512:    shaHex,
+				Murmur2:   mm2,
+				JarMeta:   meta,
 			})
-			continue
 		}
-
-		data, err := os.ReadFile(absPath)
-		if err != nil {
-			return RawInventoryRequest{}, err
-		}
-		sum := sha512.Sum512(data)
-		shaHex := hex.EncodeToString(sum[:])
-		mm2 := murmur2CurseForge(data)
-		meta := extractJarMeta(absPath)
-
-		cache[absPath] = LocalCacheEntry{
-			SizeBytes: info.Size(),
-			MtimeUnix: mtime,
-			SHA512:    shaHex,
-			Murmur2:   mm2,
-			JarMeta:   meta,
-		}
-		mods = append(mods, RawModFile{
-			Filename:  entry.Name(),
-			SizeBytes: info.Size(),
-			SHA512:    shaHex,
-			Murmur2:   mm2,
-			JarMeta:   meta,
-		})
 	}
 
 	sort.Slice(mods, func(i, j int) bool {
+		if mods[i].Kind != mods[j].Kind {
+			return mods[i].Kind < mods[j].Kind
+		}
 		return mods[i].Filename < mods[j].Filename
 	})
 
 	h := sha256.New()
 	for _, m := range mods {
-		fmt.Fprintf(h, "%s:%s\n", m.Filename, m.SHA512)
+		fmt.Fprintf(h, "%s:%s:%s\n", m.Kind, m.Filename, m.SHA512)
 	}
 	invHash := hex.EncodeToString(h.Sum(nil))
 
@@ -385,14 +409,15 @@ func discoverDirTargets(serverName, serverDir string) []ServerTarget {
 
 	switch {
 	case hasMods && hasPlugins:
-		return []ServerTarget{
-			{ServerID: serverName + "-mods", ModsDir: modsPath},
-			{ServerID: serverName + "-plugins", ModsDir: pluginsPath},
-		}
+		return []ServerTarget{{
+			ServerID:   serverName,
+			ModsDir:    modsPath,
+			PluginsDir: pluginsPath,
+		}}
 	case hasMods:
 		return []ServerTarget{{ServerID: serverName, ModsDir: modsPath}}
 	case hasPlugins:
-		return []ServerTarget{{ServerID: serverName, ModsDir: pluginsPath}}
+		return []ServerTarget{{ServerID: serverName, PluginsDir: pluginsPath}}
 	default:
 		return nil
 	}
@@ -405,33 +430,61 @@ func resolveTargets(cfg Config) ([]ServerTarget, []error) {
 	seenIDs := make(map[string]string)
 
 	addCandidate := func(c ServerTarget) {
-		key := canonicalPathKey(c.ModsDir)
-		if seenDirs[key] {
+		if c.ModsDir != "" && seenDirs[canonicalPathKey(c.ModsDir)] {
+			c.ModsDir = ""
+		}
+		if c.PluginsDir != "" && seenDirs[canonicalPathKey(c.PluginsDir)] {
+			c.PluginsDir = ""
+		}
+		if c.ModsDir == "" && c.PluginsDir == "" {
 			return
+		}
+		candidatePath := c.ModsDir
+		if candidatePath == "" {
+			candidatePath = c.PluginsDir
 		}
 		if prev, dup := seenIDs[c.ServerID]; dup {
-			errs = append(errs, fmt.Errorf("duplicate serverId %q (%q and %q)", c.ServerID, prev, c.ModsDir))
+			errs = append(errs, fmt.Errorf("duplicate serverId %q (%q and %q)", c.ServerID, prev, candidatePath))
 			return
 		}
-		seenDirs[key] = true
-		seenIDs[c.ServerID] = c.ModsDir
+		if c.ModsDir != "" {
+			seenDirs[canonicalPathKey(c.ModsDir)] = true
+		}
+		if c.PluginsDir != "" {
+			seenDirs[canonicalPathKey(c.PluginsDir)] = true
+		}
+		seenIDs[c.ServerID] = candidatePath
 		targets = append(targets, c)
 	}
 
 	for _, t := range cfg.Servers {
 		serverID := strings.TrimSpace(t.ServerID)
 		modsDir := strings.TrimSpace(t.ModsDir)
-		if serverID == "" || modsDir == "" {
-			errs = append(errs, fmt.Errorf("invalid server entry (serverId=%q, modsDir=%q)", t.ServerID, t.ModsDir))
+		pluginsDir := strings.TrimSpace(t.PluginsDir)
+		if serverID == "" || (modsDir == "" && pluginsDir == "") {
+			errs = append(errs, fmt.Errorf("invalid server entry (serverId=%q, modsDir=%q, pluginsDir=%q)", t.ServerID, t.ModsDir, t.PluginsDir))
 			continue
 		}
 		if prev, dup := seenIDs[serverID]; dup {
-			errs = append(errs, fmt.Errorf("duplicate serverId %q (%q and %q)", serverID, prev, modsDir))
+			candidatePath := modsDir
+			if candidatePath == "" {
+				candidatePath = pluginsDir
+			}
+			errs = append(errs, fmt.Errorf("duplicate serverId %q (%q and %q)", serverID, prev, candidatePath))
 			continue
 		}
-		seenDirs[canonicalPathKey(modsDir)] = true
-		seenIDs[serverID] = modsDir
-		targets = append(targets, ServerTarget{ServerID: serverID, ModsDir: modsDir})
+		if modsDir != "" {
+			seenDirs[canonicalPathKey(modsDir)] = true
+		}
+		if pluginsDir != "" {
+			seenDirs[canonicalPathKey(pluginsDir)] = true
+		}
+		candidatePath := modsDir
+		if candidatePath == "" {
+			candidatePath = pluginsDir
+		}
+		seenIDs[serverID] = candidatePath
+		targets = append(targets, ServerTarget{ServerID: serverID, ModsDir: modsDir, PluginsDir: pluginsDir})
 	}
 
 	for _, rawRoot := range cfg.ScanDirs {

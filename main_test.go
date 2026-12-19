@@ -45,26 +45,104 @@ func TestResolveTargets_ScanDirs(t *testing.T) {
 		t.Fatalf("unexpected errors: %v", errs)
 	}
 
-	got := make(map[string]string, len(targets))
+	got := make(map[string]ServerTarget, len(targets))
 	for _, target := range targets {
-		got[target.ServerID] = target.ModsDir
+		got[target.ServerID] = target
 	}
 
-	want := map[string]string{
-		"custom-1":         filepath.Join(root, "server-1", "mods"),
-		"server-2":         filepath.Join(root, "server-2", "plugins"),
-		"server-3-mods":    filepath.Join(root, "server-3", "mods"),
-		"server-3-plugins": filepath.Join(root, "server-3", "plugins"),
-		"single":           filepath.Join(single, "mods"),
+	want := map[string]ServerTarget{
+		"custom-1": {ServerID: "custom-1", ModsDir: filepath.Join(root, "server-1", "mods")},
+		"server-2": {ServerID: "server-2", PluginsDir: filepath.Join(root, "server-2", "plugins")},
+		"server-3": {
+			ServerID:   "server-3",
+			ModsDir:    filepath.Join(root, "server-3", "mods"),
+			PluginsDir: filepath.Join(root, "server-3", "plugins"),
+		},
+		"single": {ServerID: "single", ModsDir: filepath.Join(single, "mods")},
 	}
 
 	if len(got) != len(want) {
 		t.Fatalf("got %d targets (%v), want %d (%v)", len(got), got, len(want), want)
 	}
-	for id, wantDir := range want {
-		if got[id] != wantDir {
-			t.Errorf("serverId %q = %q, want %q", id, got[id], wantDir)
+	for id, wantTarget := range want {
+		gotTarget, ok := got[id]
+		if !ok {
+			t.Errorf("missing serverId %q", id)
+			continue
 		}
+		if gotTarget.ModsDir != wantTarget.ModsDir || gotTarget.PluginsDir != wantTarget.PluginsDir {
+			t.Errorf("serverId %q = {modsDir:%q pluginsDir:%q}, want {modsDir:%q pluginsDir:%q}",
+				id, gotTarget.ModsDir, gotTarget.PluginsDir, wantTarget.ModsDir, wantTarget.PluginsDir)
+		}
+	}
+}
+
+func TestScanServer_HybridSingleInventory(t *testing.T) {
+	tmp := t.TempDir()
+	folder := filepath.Join(tmp, "HybridServer")
+	modsDir := filepath.Join(folder, "mods")
+	pluginsDir := filepath.Join(folder, "plugins")
+	if err := os.MkdirAll(modsDir, 0o755); err != nil {
+		t.Fatalf("mkdir mods: %v", err)
+	}
+	if err := os.MkdirAll(pluginsDir, 0o755); err != nil {
+		t.Fatalf("mkdir plugins: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(modsDir, "forge-mod.jar"), []byte("mod-bytes"), 0o644); err != nil {
+		t.Fatalf("write mod jar: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(pluginsDir, "EssentialsX.jar"), []byte("plugin-bytes"), 0o644); err != nil {
+		t.Fatalf("write plugin jar: %v", err)
+	}
+
+	targets := discoverDirTargets("HybridServer", folder)
+	if len(targets) != 1 {
+		t.Fatalf("got %d targets (%v), want 1", len(targets), targets)
+	}
+	target := targets[0]
+	if target.ServerID != "HybridServer" || target.ModsDir != modsDir || target.PluginsDir != pluginsDir {
+		t.Fatalf("unexpected target: %+v", target)
+	}
+
+	cache := map[string]LocalCacheEntry{}
+	inv, err := scanServer(target, cache)
+	if err != nil {
+		t.Fatalf("scanServer: %v", err)
+	}
+	if inv.ServerID != "HybridServer" {
+		t.Fatalf("serverId = %q, want HybridServer", inv.ServerID)
+	}
+	wantMods := []struct{ kind, filename string }{
+		{"mod", "forge-mod.jar"},
+		{"plugin", "EssentialsX.jar"},
+	}
+	if len(inv.Mods) != len(wantMods) {
+		t.Fatalf("got %d mods (%+v), want %d", len(inv.Mods), inv.Mods, len(wantMods))
+	}
+	for i, wantMod := range wantMods {
+		if inv.Mods[i].Kind != wantMod.kind || inv.Mods[i].Filename != wantMod.filename {
+			t.Errorf("mods[%d] = {kind:%q filename:%q}, want {kind:%q filename:%q}",
+				i, inv.Mods[i].Kind, inv.Mods[i].Filename, wantMod.kind, wantMod.filename)
+		}
+	}
+	payload, err := json.Marshal(inv)
+	if err != nil {
+		t.Fatalf("marshal: %v", err)
+	}
+	if !strings.Contains(string(payload), `"kind":"plugin"`) {
+		t.Errorf("expected serialized plugin kind in payload: %s", payload)
+	}
+
+	cachedInv, err := scanServer(target, cache)
+	if err != nil {
+		t.Fatalf("scanServer cached: %v", err)
+	}
+	if cachedInv.InventoryHash != inv.InventoryHash {
+		t.Fatalf("cached inventoryHash = %q, want %q", cachedInv.InventoryHash, inv.InventoryHash)
+	}
+	if len(cachedInv.Mods) != len(wantMods) ||
+		cachedInv.Mods[0].Kind != "mod" || cachedInv.Mods[1].Kind != "plugin" {
+		t.Fatalf("cached scan lost item kinds: %+v", cachedInv.Mods)
 	}
 }
 

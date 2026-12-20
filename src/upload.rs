@@ -202,6 +202,49 @@ fn read_response_body(resp: ureq::Response) -> Result<Vec<u8>, String> {
     Ok(body)
 }
 
+pub(crate) fn get_bytes(
+    client: &mut HttpClient,
+    initial_url: &Url,
+    headers: &[(&str, &str)],
+) -> Result<Vec<u8>, String> {
+    let mut current_url = initial_url.clone();
+
+    for redirect_count in 0..=MAX_REDIRECTS {
+        let agent = client.agent_for(&current_url)?;
+        let mut req = agent.get(current_url.as_str());
+        for (name, value) in headers {
+            req = req.set(name, value);
+        }
+
+        let response = match req.call() {
+            Ok(response) => response,
+            Err(ureq::Error::Status(code, response)) => {
+                let body = read_response_body(response)?;
+                return Err(format!("HTTP {code}: {}", String::from_utf8_lossy(&body)));
+            }
+            Err(e) => return Err(e.to_string()),
+        };
+
+        let status = response.status();
+        if matches!(status, 301 | 302 | 303 | 307 | 308) {
+            let Some(location) = response.header("location") else {
+                return read_response_body(response);
+            };
+            if redirect_count == MAX_REDIRECTS {
+                return Err(format!("reached max redirects ({MAX_REDIRECTS})"));
+            }
+            current_url = current_url
+                .join(location)
+                .map_err(|e| format!("bad redirect location {location:?}: {e}"))?;
+            continue;
+        }
+
+        return read_response_body(response);
+    }
+
+    Err(format!("reached max redirects ({MAX_REDIRECTS})"))
+}
+
 fn send_with_redirects(
     client: &mut HttpClient,
     initial_url: &Url,

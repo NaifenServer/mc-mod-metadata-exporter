@@ -17,7 +17,11 @@ use crate::model::{
     ServerTarget, SideHint,
 };
 use crate::scan::{format_utc_rfc3339, scan_server};
-use crate::upload::{post_with_chunk_loop, proxy_url_for, HttpClient};
+use crate::update::{
+    compare_versions, downloading_line, expected_sha256, install_binary, paint, run_update_with,
+    UpdateOutcome,
+};
+use crate::upload::{get_bytes, post_with_chunk_loop, proxy_url_for, HttpClient};
 use serde_json::Value;
 use sha2::{Digest, Sha256, Sha512};
 use tempfile::tempdir;
@@ -1029,6 +1033,202 @@ fn cache_load_skips_invalid_entry_and_save_is_atomic() {
     let (reloaded, dropped_after) = load_cache(&cache_path);
     assert!(!dropped_after);
     assert_eq!(reloaded, cache);
+}
+
+#[test]
+fn compare_versions_orders_tags() {
+    use std::cmp::Ordering;
+    assert_eq!(compare_versions("v1.0.0", "1.0.0"), Ordering::Equal);
+    assert_eq!(compare_versions("1.10.0", "1.9.0"), Ordering::Greater);
+    assert_eq!(compare_versions("v1.0.1", "1.0.0"), Ordering::Greater);
+    assert_eq!(compare_versions("v1.0.0", "1.0.1"), Ordering::Less);
+    assert_eq!(compare_versions("1.0.0", "1.0.0-beta.1"), Ordering::Greater);
+    assert_eq!(compare_versions("1.0.0-beta.2", "1.0.0-beta.1"), Ordering::Greater);
+}
+
+#[test]
+fn expected_sha256_parses_checksum_lines() {
+    let hash = "A".repeat(64);
+    let checksums = format!("ignored line\n{hash} *mc-mod-metadata-exporter.exe\r\n");
+    assert_eq!(
+        expected_sha256(&checksums, "mc-mod-metadata-exporter.exe"),
+        Some("a".repeat(64))
+    );
+    assert_eq!(expected_sha256(&checksums, "other.exe"), None);
+    assert_eq!(expected_sha256("not-a-hash  mc-mod-metadata-exporter.exe", "mc-mod-metadata-exporter.exe"), None);
+}
+
+#[test]
+fn update_output_formatting_and_colors() {
+    assert_eq!(
+        downloading_line(None),
+        "Downloading mc-mod-metadata-exporter.exe…"
+    );
+    assert_eq!(
+        downloading_line(Some(0)),
+        "Downloading mc-mod-metadata-exporter.exe…"
+    );
+    assert_eq!(
+        downloading_line(Some(1024 * 1024)),
+        "Downloading mc-mod-metadata-exporter.exe (1.0MB)…"
+    );
+    assert_eq!(
+        downloading_line(Some(3 * 1024 * 1024 / 2)),
+        "Downloading mc-mod-metadata-exporter.exe (1.5MB)…"
+    );
+    assert_eq!(
+        paint(true, "\x1b[1;33m", "New version available: 2.0.0"),
+        "\x1b[1;33mNew version available: 2.0.0\x1b[0m"
+    );
+    assert_eq!(
+        paint(true, "\x1b[1;32m", "✔ Updated to 2.0.0 at app.exe"),
+        "\x1b[1;32m✔ Updated to 2.0.0 at app.exe\x1b[0m"
+    );
+    assert_eq!(paint(false, "\x1b[1;33m", "plain"), "plain");
+}
+
+#[test]
+fn install_binary_replaces_target_without_leftovers() {
+    let tmp = tempdir().unwrap();
+    let target = tmp.path().join("app.exe");
+    fs::write(&target, b"old").unwrap();
+    install_binary(&target, b"new bytes").unwrap();
+    assert_eq!(fs::read(&target).unwrap(), b"new bytes");
+    assert!(!tmp.path().join("app.exe.new").exists());
+    assert!(!tmp.path().join("app.exe.old").exists());
+}
+
+#[test]
+fn get_bytes_follows_redirects_and_preserves_headers() {
+    let dest = HttpTestServer::start(|_, headers, _| {
+        let lower = headers.to_ascii_lowercase();
+        assert!(lower.starts_with("get "));
+        assert!(lower.contains("x-test: 1"));
+        "final-payload".to_string()
+    });
+    let dest_url = dest.url.clone();
+    let origin =
+        HttpTestServer::start(move |_, _, _| TestResponse::redirect(307, dest_url.clone()));
+    let url = Url::parse(&format!("{}/latest", origin.url)).unwrap();
+    let bytes = get_bytes(&mut HttpClient::new(), &url, &[("X-Test", "1")]).unwrap();
+    assert_eq!(bytes, b"final-payload");
+    assert_eq!(origin.stop(), 1);
+    assert_eq!(dest.stop(), 1);
+}
+
+#[test]
+fn run_update_with_downloads_verifies_and_installs() {
+    let tmp = tempdir().unwrap();
+    let target = tmp.path().join("mc-mod-metadata-exporter.exe");
+    fs::write(&target, b"old-binary").unwrap();
+
+    let payload = b"new-binary-payload";
+    let checksum_body = format!("{}  mc-mod-metadata-exporter.exe\n", sha256_hex(payload));
+    let payload_body = String::from_utf8(payload.to_vec()).unwrap();
+    let asset_server = HttpTestServer::start(move |_, headers, _| {
+        let lower = headers.to_ascii_lowercase();
+        assert!(lower.starts_with("get "));
+        assert!(lower.contains("user-agent: mc-mod-metadata-exporter/1.0.0"));
+        if lower.starts_with("get /checksums.txt") {
+            TestResponse::with_status(200, checksum_body.clone())
+        } else {
+            TestResponse::with_status(200, payload_body.clone())
+        }
+    });
+    let asset_url = asset_server.url.clone();
+    let api_server = HttpTestServer::start(move |_, headers, _| {
+        let lower = headers.to_ascii_lowercase();
+        assert!(lower.starts_with("get "));
+        assert!(lower.contains("user-agent: mc-mod-metadata-exporter/1.0.0"));
+        assert!(lower.contains("accept: application/vnd.github+json"));
+        serde_json::json!({
+            "tag_name": "v1.2.0",
+            "assets": [
+                {
+                    "name": "checksums.txt",
+                    "browser_download_url": format!("{asset_url}/checksums.txt")
+                },
+                {
+                    "name": "mc-mod-metadata-exporter.exe",
+                    "browser_download_url": format!("{asset_url}/mc-mod-metadata-exporter.exe")
+                }
+            ]
+        })
+        .to_string()
+    });
+
+    let outcome = run_update_with(&api_server.url, &target, "1.0.0").unwrap();
+    assert_eq!(
+        outcome,
+        UpdateOutcome::Updated {
+            from: "1.0.0".to_string(),
+            to: "1.2.0".to_string()
+        }
+    );
+    assert_eq!(fs::read(&target).unwrap(), payload.to_vec());
+    assert_eq!(api_server.stop(), 1);
+    assert_eq!(asset_server.stop(), 2);
+    assert!(!tmp.path().join("mc-mod-metadata-exporter.exe.new").exists());
+    assert!(!tmp.path().join("mc-mod-metadata-exporter.exe.old").exists());
+}
+
+#[test]
+fn run_update_with_reports_up_to_date_without_downloads() {
+    let tmp = tempdir().unwrap();
+    let target = tmp.path().join("mc-mod-metadata-exporter.exe");
+    fs::write(&target, b"old-binary").unwrap();
+    let api_server = HttpTestServer::start(|_, _, _| {
+        r#"{"tag_name":"v1.0.0","assets":[]}"#.to_string()
+    });
+
+    let outcome = run_update_with(&api_server.url, &target, "1.0.0").unwrap();
+    assert_eq!(
+        outcome,
+        UpdateOutcome::UpToDate {
+            current: "1.0.0".to_string()
+        }
+    );
+    assert_eq!(fs::read(&target).unwrap(), b"old-binary");
+    assert_eq!(api_server.stop(), 1);
+}
+
+#[test]
+fn run_update_with_checksum_mismatch_keeps_existing_binary() {
+    let tmp = tempdir().unwrap();
+    let target = tmp.path().join("mc-mod-metadata-exporter.exe");
+    fs::write(&target, b"old-binary").unwrap();
+    let bad_checksums = format!("{}  mc-mod-metadata-exporter.exe\n", "0".repeat(64));
+    let asset_server = HttpTestServer::start(move |_, headers, _| {
+        let lower = headers.to_ascii_lowercase();
+        if lower.starts_with("get /checksums.txt") {
+            TestResponse::with_status(200, bad_checksums.clone())
+        } else {
+            TestResponse::with_status(200, "unexpected-binary".to_string())
+        }
+    });
+    let asset_url = asset_server.url.clone();
+    let api_server = HttpTestServer::start(move |_, _, _| {
+        serde_json::json!({
+            "tag_name": "v2.0.0",
+            "assets": [
+                {
+                    "name": "checksums.txt",
+                    "browser_download_url": format!("{asset_url}/checksums.txt")
+                },
+                {
+                    "name": "mc-mod-metadata-exporter.exe",
+                    "browser_download_url": format!("{asset_url}/mc-mod-metadata-exporter.exe")
+                }
+            ]
+        })
+        .to_string()
+    });
+
+    let err = run_update_with(&api_server.url, &target, "1.0.0").unwrap_err();
+    assert!(err.contains("checksum mismatch"), "unexpected error: {err}");
+    assert_eq!(fs::read(&target).unwrap(), b"old-binary");
+    assert_eq!(api_server.stop(), 1);
+    assert_eq!(asset_server.stop(), 2);
 }
 
 #[test]

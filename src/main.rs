@@ -6,6 +6,7 @@ mod jar;
 mod model;
 mod paths;
 mod scan;
+mod update;
 mod upload;
 
 #[cfg(test)]
@@ -21,7 +22,16 @@ use std::time::Duration;
 use upload::{post_with_chunk_loop, HttpClient};
 
 fn main() {
-    let cfg_path = cli::config_path_from_env();
+    let cfg_path = match cli::command_from_env() {
+        cli::Command::Run { config } => config,
+        cli::Command::Update => {
+            if let Err(e) = update::run_update() {
+                eprintln!("update failed: {e}");
+                process::exit(1);
+            }
+            return;
+        }
+    };
 
     let cfg_raw = match std::fs::read(&cfg_path) {
         Ok(raw) => raw,

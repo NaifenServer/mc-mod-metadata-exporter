@@ -371,3 +371,200 @@ fn cli_null_config_fails_parse() {
         "null config should fail parsing, got: {stderr}"
     );
 }
+
+fn copy_cli_binary(dir: &Path) -> std::path::PathBuf {
+    let name = if cfg!(windows) {
+        "mc-mod-metadata-exporter.exe"
+    } else {
+        "mc-mod-metadata-exporter"
+    };
+    let dest = dir.join(name);
+    fs::copy(BIN, &dest).unwrap();
+    dest
+}
+
+fn test_sha256_hex(bytes: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    let mut hasher = Sha256::new();
+    hasher.update(bytes);
+    hasher
+        .finalize()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
+#[test]
+fn cli_update_downloads_verifies_and_replaces_executable() {
+    let tmp = tempdir().unwrap();
+    let exe = copy_cli_binary(tmp.path());
+
+    let new_bytes = b"updated-test-binary-payload";
+    let checksums = format!(
+        "{}  mc-mod-metadata-exporter.exe\n",
+        test_sha256_hex(new_bytes)
+    );
+    let new_body = String::from_utf8(new_bytes.to_vec()).unwrap();
+    let asset_server = HttpTestServer::start(move |_, headers, _| {
+        let first = headers.lines().next().unwrap_or("");
+        if first.contains("/checksums.txt") {
+            TestResponse::ok(checksums.clone())
+        } else if first.contains("/mc-mod-metadata-exporter.exe") {
+            TestResponse::ok(new_body.clone())
+        } else {
+            TestResponse::with_status(404, "not found")
+        }
+    });
+    let asset_url = asset_server.url.clone();
+    let api_server = HttpTestServer::start(move |_, _, _| {
+        json!({
+            "tag_name": "v9.9.9",
+            "assets": [
+                {
+                    "name": "checksums.txt",
+                    "browser_download_url": format!("{asset_url}/checksums.txt")
+                },
+                {
+                    "name": "mc-mod-metadata-exporter.exe",
+                    "browser_download_url": format!("{asset_url}/mc-mod-metadata-exporter.exe"),
+                    "size": 2 * 1024 * 1024
+                }
+            ]
+        })
+        .to_string()
+    });
+
+    let output = Command::new(&exe)
+        .arg("update")
+        .current_dir(tmp.path())
+        .env(
+            "MC_MOD_METADATA_EXPORTER_UPDATE_URL",
+            format!("{}/releases/latest", api_server.url),
+        )
+        .output()
+        .expect("run update command");
+    assert!(
+        output.status.success(),
+        "update failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        stdout.contains("Current version: 1.0.0"),
+        "unexpected stdout: {stdout}"
+    );
+    assert!(
+        stdout.contains("New version available: 9.9.9"),
+        "unexpected stdout: {stdout}"
+    );
+    assert!(
+        stdout.contains("Downloading mc-mod-metadata-exporter.exe (2.0MB)…"),
+        "unexpected stdout: {stdout}"
+    );
+    assert!(
+        stdout.contains(&format!(
+            "Verified sha256:{}",
+            test_sha256_hex(new_bytes)
+        )),
+        "unexpected stdout: {stdout}"
+    );
+    assert!(
+        stdout.contains("Installing update..."),
+        "unexpected stdout: {stdout}"
+    );
+    assert!(
+        stdout.contains("✔ Updated to 9.9.9 at "),
+        "unexpected stdout: {stdout}"
+    );
+    assert!(
+        !stdout.contains('\x1b'),
+        "piped output should not contain ANSI codes: {stdout}"
+    );
+    assert_eq!(fs::read(&exe).unwrap(), new_bytes.to_vec());
+    assert_eq!(api_server.stop(), 1);
+    assert_eq!(asset_server.stop(), 2);
+}
+
+#[test]
+fn cli_update_reports_up_to_date_without_config() {
+    let tmp = tempdir().unwrap();
+    let exe = copy_cli_binary(tmp.path());
+    let original = fs::read(&exe).unwrap();
+    let tag = format!("v{}", env!("CARGO_PKG_VERSION"));
+    let api_server = HttpTestServer::start(move |_, _, _| {
+        json!({"tag_name": tag, "assets": []}).to_string()
+    });
+
+    let output = Command::new(&exe)
+        .arg("update")
+        .current_dir(tmp.path())
+        .env("MC_MOD_METADATA_EXPORTER_UPDATE_URL", &api_server.url)
+        .output()
+        .expect("run update command");
+    assert!(
+        output.status.success(),
+        "update failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        stdout.contains(&format!("Current version: {}", env!("CARGO_PKG_VERSION"))),
+        "unexpected stdout: {stdout}"
+    );
+    assert!(
+        stdout.contains("Already up to date."),
+        "unexpected stdout: {stdout}"
+    );
+    assert_eq!(fs::read(&exe).unwrap(), original);
+    assert_eq!(api_server.stop(), 1);
+}
+
+#[test]
+fn cli_update_checksum_mismatch_exits_1_and_keeps_existing_binary() {
+    let tmp = tempdir().unwrap();
+    let exe = copy_cli_binary(tmp.path());
+    let original = fs::read(&exe).unwrap();
+
+    let bad_checksums = format!("{}  mc-mod-metadata-exporter.exe\n", "0".repeat(64));
+    let asset_server = HttpTestServer::start(move |_, headers, _| {
+        let first = headers.lines().next().unwrap_or("");
+        if first.contains("/checksums.txt") {
+            TestResponse::ok(bad_checksums.clone())
+        } else {
+            TestResponse::ok("unexpected-binary")
+        }
+    });
+    let asset_url = asset_server.url.clone();
+    let api_server = HttpTestServer::start(move |_, _, _| {
+        json!({
+            "tag_name": "v9.9.9",
+            "assets": [
+                {
+                    "name": "checksums.txt",
+                    "browser_download_url": format!("{asset_url}/checksums.txt")
+                },
+                {
+                    "name": "mc-mod-metadata-exporter.exe",
+                    "browser_download_url": format!("{asset_url}/mc-mod-metadata-exporter.exe")
+                }
+            ]
+        })
+        .to_string()
+    });
+
+    let output = Command::new(&exe)
+        .arg("update")
+        .current_dir(tmp.path())
+        .env("MC_MOD_METADATA_EXPORTER_UPDATE_URL", &api_server.url)
+        .output()
+        .expect("run update command");
+    assert_failed(&output, "checksum mismatch");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("checksum mismatch"),
+        "expected checksum diagnostic, got: {stderr}"
+    );
+    assert_eq!(fs::read(&exe).unwrap(), original);
+    assert_eq!(api_server.stop(), 1);
+    assert_eq!(asset_server.stop(), 2);
+}

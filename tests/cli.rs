@@ -450,7 +450,7 @@ fn cli_update_downloads_verifies_and_replaces_executable() {
     );
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert!(
-        stdout.contains("Current version: 1.0.0"),
+        stdout.contains(&format!("Current version: {}", env!("CARGO_PKG_VERSION"))),
         "unexpected stdout: {stdout}"
     );
     assert!(

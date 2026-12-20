@@ -1,31 +1,35 @@
 # mc-mod-metadata-exporter
 
-Lightweight single-binary Rust exporter for cross-loader Minecraft mod JAR metadata and hashes.
+Exports installed Minecraft server mod and plugin metadata and hashes to a sync endpoint.
 
-Reads embedded JAR metadata across multiple server `mods/` and `plugins/` directories (Fabric, NeoForge, Forge, Quilt, Bukkit/Paper) via the ZIP Central Directory (`MANIFEST.MF` fallback included), computes `SHA-512` and CurseForge normalized `Murmur2` hashes, skips non-`.jar` files silently, caches unchanged files locally by `(size, mtime)`, and exports inventories over HTTPS (`POST /api/sync` with Bearer token and chunked `partial` loop). HTTPS validates certificates against the OS trust store and honors standard proxy environment variables.
+## Usage
+
+Run with a config file:
+
+```bash
+mc-mod-metadata-exporter.exe -config C:\mc-mod-metadata-exporter\exporter.json
+```
+
+### Update
+
+Update to the latest release:
+
+```bash
+mc-mod-metadata-exporter.exe update
+```
 
 ## Configuration
 
-- `scanDirs`: Parent directories (or individual server directories) to auto-discover at depth 1. Only checks `<server>/mods` and `<server>/plugins` without reading `world/`, `logs/`, or other directories.
-  - Only `mods/` exists -> `serverId` is `<folder>`; scanned JAR entries carry `"kind": "mod"`.
-  - Only `plugins/` exists -> `serverId` is `<folder>`; scanned JAR entries carry `"kind": "plugin"`.
-  - Both `mods/` and `plugins/` exist -> one `RawInventoryRequest` with `serverId` `<folder>` containing entries from both directories, serialized with `"kind": "mod"` or `"kind": "plugin"`.
-- `servers`: Optional explicit `{ "serverId", "modsDir"?, "pluginsDir"? }` entries (at least one directory). Explicit entries override auto-discovered directories pointing to the same path; when an explicit entry shares a `serverId` with a discovered hybrid folder, the folder's unclaimed directory is merged into the explicit entry, while conflicting extra directories still error as duplicate `serverId`.
-- `maxPartialBatches`: Maximum `partial` retry batches per server (`0` by default = no fixed cap while `remaining` strictly decreases; aborts immediately if `remaining` stalls or is `<= 0`).
-- Exit status: Exits with code `1` if discovery, scanning, or upload fails for any server so Windows Task Scheduler detects failures.
+Copy `exporter.example.json` to `exporter.json` and edit it for your servers.
 
-## Build (Windows x64)
+- `endpoint`: Sync server URL.
+- `tokenEnv`: Name of the environment variable holding the sync token. `token` can be set in the config file instead; a non-empty `tokenEnv` value overrides `token`.
+- `scanDirs`: Parent folders (or individual server folders) to scan for `mods` and `plugins` directories. Each server folder is exported with its folder name as `serverId`.
+- `servers`: Explicit server entries with `serverId` and optional `modsDir` / `pluginsDir`. At least one directory is required.
+- `cachePath`: Optional path for the local file cache.
+- `maxPartialBatches`: Optional limit on retry batches when the sync server reports partial progress (`0` means no fixed limit).
 
-GitHub Actions (`.github/workflows/build.yml`) builds `mc-mod-metadata-exporter.exe` with Rust stable on `windows-latest` on every push/PR/manual dispatch, uploading `dist/mc-mod-metadata-exporter.exe` and `dist/checksums.txt` as the `mc-mod-metadata-exporter-windows-amd64` workflow artifact, then attaches both files to GitHub Releases on `v*` tags.
-
-To build locally with Rust stable on Windows:
-
-```bash
-cargo test
-cargo build --release
-```
-
-This produces `target/release/mc-mod-metadata-exporter.exe`.
+The exporter exits with code `1` if any server fails to scan or upload, so Windows Task Scheduler can detect failures.
 
 ## Task Scheduler Usage
 
